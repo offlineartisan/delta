@@ -1,14 +1,19 @@
-use anstyle_parse::{Params, ParamsIter};
-use core::str::Bytes;
+use anstyle_parse::Params;
 use std::convert::TryFrom;
 use std::iter;
 
 pub struct AnsiElementIterator<'a> {
-    // The input bytes
-    bytes: Bytes<'a>,
+    // The input string
+    s: &'a str,
 
-    // The state machine
-    machine: anstyle_parse::Parser,
+    // The state machine (initialized lazily when a non-fast-path ANSI sequence is encountered)
+    machine: Option<anstyle_parse::Parser>,
+
+    // True when `machine` is known to be in State::Ground (or not yet created).
+    in_ground: bool,
+
+    // Whether to parse SGR parameters into `ansi_term::Style`.
+    parse_styles: bool,
 
     // Becomes non-None when the parser finishes parsing an ANSI sequence.
     // This is never Element::Text.
@@ -38,6 +43,12 @@ struct Performer {
 
     // Whether the parser is currently inside an ANSI escape sequence.
     in_escape: bool,
+
+    // Whether the callback guarantees the parser is in State::Ground afterward (for byte != 0x1b).
+    returned_to_ground: bool,
+
+    // Whether to parse SGR parameters into `ansi_term::Style`.
+    parse_styles: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,9 +77,19 @@ impl Element {
 
 impl<'a> AnsiElementIterator<'a> {
     pub fn new(s: &'a str) -> Self {
+        Self::with_style_parsing(s, true)
+    }
+
+    pub(crate) fn new_without_styles(s: &'a str) -> Self {
+        Self::with_style_parsing(s, false)
+    }
+
+    fn with_style_parsing(s: &'a str, parse_styles: bool) -> Self {
         Self {
-            machine: anstyle_parse::Parser::<anstyle_parse::DefaultCharAccumulator>::new(),
-            bytes: s.bytes(),
+            s,
+            machine: None,
+            in_ground: true,
+            parse_styles,
             element: None,
             element_end: 0,
             text_length: 0,
@@ -77,20 +98,109 @@ impl<'a> AnsiElementIterator<'a> {
         }
     }
 
+    /// Fast-scan a standard CSI sequence (`\x1b[` + `[0-9:;]*` + `[@-~]`) starting at `self.pos`
+    /// when `self.in_ground` is true.
+    /// Falls back to `anstyle_parse::Parser` on any other byte, subparameter when style parsing
+    /// is enabled, or unterminated sequence.
+    #[inline]
+    fn try_fast_csi(&mut self, bytes: &[u8]) -> bool {
+        let mut j = self.pos + 1;
+        if bytes.get(j) != Some(&b'[') {
+            return false;
+        }
+        j += 1;
+        if !self.parse_styles {
+            let mut seps = 0usize;
+            while let Some(&b) = bytes.get(j) {
+                if (0x30..=0x3b).contains(&b) {
+                    if b == b';' || b == b':' {
+                        seps += 1;
+                    }
+                    j += 1;
+                } else if (0x40..=0x7e).contains(&b) {
+                    self.pos = j + 1;
+                    self.element_end = self.pos;
+                    // anstyle_parse::Params holds at most 32 parameters/subparameters;
+                    // >= 32 separators sets `ignore = true` on CsiDispatch -> Element::Csi.
+                    self.element = if b == b'm' && seps < 32 {
+                        Some(Element::Sgr(ansi_term::Style::default(), 0, 0))
+                    } else {
+                        Some(Element::Csi(0, 0))
+                    };
+                    return true;
+                } else {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        let mut params = [0u16; 32];
+        let mut len = 0usize;
+        let mut param = 0u16;
+        let mut ignoring = false;
+        while let Some(&b) = bytes.get(j) {
+            if b.is_ascii_digit() {
+                if !ignoring {
+                    param = param.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                }
+                j += 1;
+            } else if b == b';' {
+                if len == 32 {
+                    ignoring = true;
+                } else {
+                    params[len] = param;
+                    len += 1;
+                    param = 0;
+                }
+                j += 1;
+            } else if (0x40..=0x7e).contains(&b) {
+                self.pos = j + 1;
+                self.element_end = self.pos;
+                if len == 32 {
+                    ignoring = true;
+                } else {
+                    params[len] = param;
+                    len += 1;
+                }
+                self.element = if b == b'm' && !ignoring {
+                    let style = ansi_term_style_from_sgr_parameters(
+                        &mut params[..len].iter().map(std::slice::from_ref),
+                    );
+                    Some(Element::Sgr(style, 0, 0))
+                } else {
+                    Some(Element::Csi(0, 0))
+                };
+                return true;
+            } else {
+                // Subparameter ':', intermediate, private marker, C0 control, or non-ASCII:
+                // fall back to anstyle_parse::Parser.
+                return false;
+            }
+        }
+        false
+    }
+
     fn advance_vte(&mut self, byte: u8) {
         let mut performer = Performer {
             in_escape: self.start + self.text_length < self.pos,
+            parse_styles: self.parse_styles,
             ..Performer::default()
         };
-        self.machine.advance(&mut performer, byte);
+        let machine = self.machine.get_or_insert_with(
+            anstyle_parse::Parser::<anstyle_parse::DefaultCharAccumulator>::new,
+        );
+        machine.advance(&mut performer, byte);
         self.element = performer.element;
         self.pos += 1;
+        self.in_ground =
+            byte != 0x1b && (performer.returned_to_ground || (self.in_ground && byte < 0x80));
 
         if self.element.is_some() {
             // The C1 control byte 0x9c ends some sequences, but in UTF-8 it can also be part of a
             // character. Do not end the element inside that character.
-            while matches!(self.bytes.clone().next(), Some(0x80..=0xbf)) {
-                self.bytes.next();
+            let bytes = self.s.as_bytes();
+            while matches!(bytes.get(self.pos), Some(0x80..=0xbf)) {
                 self.pos += 1;
             }
             self.element_end = self.pos;
@@ -112,13 +222,28 @@ impl Iterator for AnsiElementIterator<'_> {
     type Item = Element;
 
     fn next(&mut self) -> Option<Element> {
+        let bytes = self.s.as_bytes();
         // If the last element emitted was text, then there may be a non-text element waiting
         // to be emitted. In that case we do not consume a new byte.
-        while self.element.is_none() {
-            match self.bytes.next() {
-                Some(b) => self.advance_vte(b),
-                None => break,
+        while self.element.is_none() && self.pos < bytes.len() {
+            if self.in_ground
+                && self.start + self.text_length == self.pos
+                && self.s.is_char_boundary(self.pos)
+            {
+                if let Some(offset) = self.s[self.pos..].find('\x1b') {
+                    self.text_length += offset;
+                    self.pos += offset;
+                } else {
+                    self.text_length += bytes.len() - self.pos;
+                    self.pos = bytes.len();
+                    break;
+                }
+                if self.try_fast_csi(bytes) {
+                    break;
+                }
             }
+            let b = bytes[self.pos];
+            self.advance_vte(b);
         }
 
         if let Some(mut element) = self.element.take() {
@@ -152,6 +277,7 @@ impl Iterator for AnsiElementIterator<'_> {
 // Based on https://github.com/alacritty/vte/blob/v0.9.0/examples/parselog.rs
 impl anstyle_parse::Perform for Performer {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, byte: u8) {
+        self.returned_to_ground = true;
         if ignore || intermediates.len() > 1 {
             self.element = Some(Element::Csi(0, 0));
             return;
@@ -164,7 +290,11 @@ impl anstyle_parse::Perform for Performer {
                 // Probably doesn't need to be handled: https://github.com/dandavison/delta/pull/431#discussion_r536883568
                 Some(Element::Csi(0, 0))
             } else {
-                let style = ansi_term_style_from_sgr_parameters(&mut params.iter());
+                let style = if self.parse_styles {
+                    ansi_term_style_from_sgr_parameters(&mut params.iter())
+                } else {
+                    ansi_term::Style::default()
+                };
                 Some(Element::Sgr(style, 0, 0))
             }
         } else {
@@ -175,10 +305,14 @@ impl anstyle_parse::Perform for Performer {
     }
 
     fn print(&mut self, c: char) {
+        self.returned_to_ground = true;
         self.text_length += c.len_utf8();
     }
 
     fn execute(&mut self, byte: u8) {
+        if matches!(byte, 0x18 | 0x1a) {
+            self.returned_to_ground = true;
+        }
         if self.in_escape {
             // CAN (0x18) and SUB (0x1a) cancel an in-progress escape sequence and return to
             // Ground. Emit the cancelled sequence so subsequent text starts at `pos`.
@@ -198,20 +332,25 @@ impl anstyle_parse::Perform for Performer {
     fn put(&mut self, _byte: u8) {}
 
     fn unhook(&mut self) {
+        self.returned_to_ground = true;
         self.element = Some(Element::Esc(0, 0));
     }
 
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
+        self.returned_to_ground = true;
         self.element = Some(Element::Osc(0, 0));
     }
 
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {
+        self.returned_to_ground = true;
         self.element = Some(Element::Esc(0, 0));
     }
 }
 
 // Based on https://github.com/alacritty/alacritty/blob/9e71002e40d5487c6fa2571a3a3c4f5c8f679334/alacritty_terminal/src/ansi.rs#L1175
-fn ansi_term_style_from_sgr_parameters(params: &mut ParamsIter<'_>) -> ansi_term::Style {
+fn ansi_term_style_from_sgr_parameters<'a>(
+    params: &mut impl Iterator<Item = &'a [u16]>,
+) -> ansi_term::Style {
     let mut style = ansi_term::Style::new();
     while let Some(param) = params.next() {
         match param {
@@ -558,5 +697,141 @@ mod tests {
         assert_eq!(strip_ansi_codes("a\x1bX✓é\x1b[0mc"), "aéc");
         // From a gzip-compressed file that git shows as text.
         assert_eq!(strip_ansi_codes("\x1bX\u{b72d}\u{fffd}\x1bS"), "\u{fffd}");
+    }
+
+    #[test]
+    fn test_iterator_fast_paths_match_vte_reference() {
+        use anstyle_parse::{DefaultCharAccumulator, Parser};
+
+        // Pure byte-by-byte VTE reference matching the original AnsiElementIterator.
+        fn reference_elements(s: &str) -> Vec<Element> {
+            let mut bytes = s.bytes();
+            let mut machine = Parser::<DefaultCharAccumulator>::new();
+            let mut element: Option<Element> = None;
+            let mut element_end = 0usize;
+            let mut text_length = 0usize;
+            let mut start = 0usize;
+            let mut pos = 0usize;
+            let mut out = Vec::new();
+            loop {
+                while element.is_none() {
+                    match bytes.next() {
+                        Some(b) => {
+                            let mut performer = super::Performer {
+                                in_escape: start + text_length < pos,
+                                parse_styles: true,
+                                ..super::Performer::default()
+                            };
+                            machine.advance(&mut performer, b);
+                            element = performer.element;
+                            pos += 1;
+
+                            if element.is_some() {
+                                while matches!(bytes.clone().next(), Some(0x80..=0xbf)) {
+                                    bytes.next();
+                                    pos += 1;
+                                }
+                                element_end = pos;
+                            } else if performer.text_length > 0 {
+                                let text_start = pos - performer.text_length;
+                                if start + text_length < text_start {
+                                    element = Some(Element::Esc(0, 0));
+                                    element_end = text_start;
+                                    continue;
+                                }
+                            }
+                            text_length += performer.text_length;
+                        }
+                        None => break,
+                    }
+                }
+                if let Some(mut el) = element.take() {
+                    if text_length > 0 {
+                        let s0 = start;
+                        start += text_length;
+                        text_length = 0;
+                        element = Some(el);
+                        out.push(Element::Text(s0, start));
+                        continue;
+                    }
+                    el.set_range(start, element_end);
+                    start = element_end;
+                    text_length = pos - element_end;
+                    out.push(el);
+                    continue;
+                }
+                if text_length > 0 {
+                    text_length = 0;
+                    out.push(Element::Text(start, pos));
+                    continue;
+                }
+                break;
+            }
+            out
+        }
+
+        let sgr_32_params = format!("a\x1b[{}mb", ";".repeat(31));
+        let sgr_32_red = format!("a\x1b[{}31mb", ";".repeat(31));
+        let sgr_33_params = format!("a\x1b[{}mb", ";".repeat(32));
+        let sgr_34_params = format!("a\x1b[{}mb", ";".repeat(33));
+        let sgr_32_colons = format!("a\x1b[{}mb", ":".repeat(31));
+        let sgr_33_colons = format!("a\x1b[{}mb", ":".repeat(32));
+        let long_plain = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let cases: Vec<&str> = vec![
+            "",
+            long_plain,
+            "plain\x7fdel\x00nul\x18can\x1asub\n",
+            "バー日本語テキスト",
+            "\x1b[m",
+            "\x1b[0m",
+            "\x1b[;31mred\x1b[31;m",
+            "\x1b[99999moverflow\x1b[0m",
+            "\x1b[38;2;248;248;242;48;2;40;42;54mtruecolor\x1b[0m",
+            "\x1b[38;5;196;1;3;4;7;9mstyled\x1b[0m",
+            "\x1b[4:3mundercurl\x1b[38:2::10:20:30mcolon\x1b[0m",
+            "\x1b[0K\x1b[K\x1b[@\x1b[~after",
+            "\x1b[?25lprivate\x1b[ 1mintermediate\x1b[0m",
+            "\x1b[31\x00mc0_in_csi\x1b[31\x18cancelled",
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\tail",
+            "\x1b]0;window title\x07after_bel",
+            "\x1bPqdata\x1b\\after_dcs_st",
+            "\x1bPqdata\x18after_dcs_can",
+            "prefix\x1b[31",
+            "a\x1b[1<mバー\x1b[0mc",
+            "a\x1b[1<m\u{fffd}b\x1b[0mc",
+            "\x1b[ 1m\u{fffd}\x1b[31mb",
+            "a\x1bPq✓b\x1b[0mc",
+            "a\x1bX✓é\x1b[0mc",
+            "\x1bX\u{b72d}\u{fffd}\x1bS",
+            "a\x1b[1<m\nb\x1b[0mc",
+            "a\x1b[1<m\x1b[0mb",
+            "a\x1bPq\u{1c000}b\x1b[0mc",
+            "a\x1bX\u{1c000}b\x1b[0mc",
+            "a\x1b[1<m",
+            "a\x1b\u{fffd}\x00\x00Nb",
+            &sgr_32_params,
+            &sgr_32_red,
+            &sgr_33_params,
+            &sgr_34_params,
+            &sgr_32_colons,
+            &sgr_33_colons,
+        ];
+
+        for s in cases {
+            let expected = reference_elements(s);
+            let actual: Vec<Element> = AnsiElementIterator::new(s).collect();
+            assert_eq!(actual, expected, "AnsiElementIterator::new({s:?})");
+
+            let no_style: Vec<Element> = AnsiElementIterator::new_without_styles(s).collect();
+            let erase_style = |el: Element| match el {
+                Element::Sgr(_, a, b) => Element::Sgr(ansi_term::Style::default(), a, b),
+                other => other,
+            };
+            let expected_no_style: Vec<Element> = expected.into_iter().map(erase_style).collect();
+            assert_eq!(
+                no_style, expected_no_style,
+                "AnsiElementIterator::new_without_styles({s:?})"
+            );
+        }
     }
 }
