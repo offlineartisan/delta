@@ -4,6 +4,7 @@ mod iterator;
 use std::borrow::Cow;
 
 use ansi_term::Style;
+#[cfg(test)]
 use itertools::Itertools;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -28,20 +29,77 @@ pub(crate) fn osc8_hyperlink_uri(osc_sequence: &str) -> Option<&str> {
     Some(uri)
 }
 
+#[inline]
+fn is_printable_ascii(s: &str) -> bool {
+    let (chunks, remainder) = s.as_bytes().as_chunks::<16>();
+    for chunk in chunks {
+        let mut all_ok = true;
+        for &b in chunk {
+            all_ok &= b.wrapping_sub(0x20) < 0x5f;
+        }
+        if !all_ok {
+            return false;
+        }
+    }
+    remainder.iter().all(|&b| b.wrapping_sub(0x20) < 0x5f)
+}
+
+#[inline]
+fn str_display_width(s: &str) -> usize {
+    if is_printable_ascii(s) {
+        s.len()
+    } else {
+        s.width()
+    }
+}
+
 pub fn strip_ansi_codes(s: &str) -> String {
-    if !s.as_bytes().iter().any(|&b| b == 0x1b || b == 0x7f) {
+    if !s.contains('\x1b') {
         return s.to_owned();
     }
-    strip_ansi_codes_from_strings_iterator(ansi_strings_iterator(s))
+    let mut out = String::with_capacity(s.len());
+    for element in AnsiElementIterator::new_without_styles(s) {
+        if let Element::Text(i, j) = element {
+            out.push_str(&s[i..j]);
+        }
+    }
+    out
 }
 
 pub fn measure_text_width(s: &str) -> usize {
-    if !s.as_bytes().iter().any(|&b| b == 0x1b || b == 0x7f) {
-        return s.width();
+    if !s.contains('\x1b') {
+        return str_display_width(s);
     }
-    ansi_strings_iterator(s).fold(0, |acc, (element, is_ansi)| {
-        acc + if is_ansi { 0 } else { element.width() }
+    AnsiElementIterator::new_without_styles(s).fold(0, |acc, element| {
+        acc + match element {
+            Element::Text(i, j) => str_display_width(&s[i..j]),
+            _ => 0,
+        }
     })
+}
+
+fn push_truncated_text(result: &mut String, t: &str, display_width: usize, used: &mut usize) {
+    for g in t.graphemes(true) {
+        let width_of_grapheme = g.width();
+        if *used + width_of_grapheme > display_width {
+            // Handle case "2." mentioned in `truncate_str` docs and fill the
+            // hole left by double-width (2w) truncation.
+            if width_of_grapheme == 2 && *used < display_width {
+                result.push(' ');
+            } else if width_of_grapheme > 2 {
+                // Should not happen, this means either unicode_segmentation
+                // graphemes are too wide, or the unicode_width is calculated wrong.
+                // Fallback:
+                debug_assert!(width_of_grapheme <= 2, "strange grapheme width");
+                for _ in 0..display_width.saturating_sub(*used) {
+                    result.push(' ');
+                }
+            }
+            break;
+        }
+        result.push_str(g);
+        *used += width_of_grapheme;
+    }
 }
 
 /// Truncate string such that `tail` is present as a suffix, preceded by as much of `s` as can be
@@ -58,48 +116,94 @@ pub fn measure_text_width(s: &str) -> usize {
 // 4. If tail was exhausted, then contribute graphemes and ANSI escape sequences from `s` until the
 //    display_width of the result would exceed `display_width`.
 pub fn truncate_str<'a>(s: &'a str, display_width: usize, tail: &str) -> Cow<'a, str> {
-    let items = ansi_strings_iterator(s).collect::<Vec<(&str, bool)>>();
-    let width = strip_ansi_codes_from_strings_iterator(items.iter().copied()).width();
-    if width <= display_width {
-        return Cow::from(s);
+    if s.len() <= display_width {
+        return Cow::Borrowed(s);
     }
-    let result_tail = if !tail.is_empty() {
-        truncate_str(tail, display_width, "").to_string()
-    } else {
-        String::new()
-    };
-    let mut used = measure_text_width(&result_tail);
-    let mut result = String::new();
-    for (t, is_ansi) in items {
-        if !is_ansi {
-            for g in t.graphemes(true) {
-                let width_of_grapheme = g.width();
-                if used + width_of_grapheme > display_width {
-                    // Handle case "2." mentioned in `truncate_str` docs and fill the
-                    // hole left by double-width (2w) truncation.
-                    if width_of_grapheme == 2 && used < display_width {
-                        result.push(' ');
-                    } else if width_of_grapheme > 2 {
-                        // Should not happen, this means either unicode_segmentation
-                        // graphemes are too wide, or the unicode_width is calculated wrong.
-                        // Fallback:
-                        debug_assert!(width_of_grapheme <= 2, "strange grapheme width");
-                        for _ in 0..display_width.saturating_sub(used) {
-                            result.push(' ');
-                        }
-                    }
+    if !s.contains('\x1b') {
+        if is_printable_ascii(s) {
+            let result_tail = if !tail.is_empty() {
+                truncate_str(tail, display_width, "")
+            } else {
+                Cow::Borrowed("")
+            };
+            let used = measure_text_width(&result_tail);
+            let keep = display_width.saturating_sub(used);
+            let mut result = String::with_capacity(keep + result_tail.len());
+            result.push_str(&s[..keep]);
+            result.push_str(&result_tail);
+            return Cow::Owned(result);
+        }
+        if s.width() <= display_width {
+            return Cow::Borrowed(s);
+        }
+        let result_tail = if !tail.is_empty() {
+            truncate_str(tail, display_width, "")
+        } else {
+            Cow::Borrowed("")
+        };
+        let mut used = measure_text_width(&result_tail);
+        let mut result = String::with_capacity(display_width + result_tail.len());
+        push_truncated_text(&mut result, s, display_width, &mut used);
+        result.push_str(&result_tail);
+        return Cow::Owned(result);
+    }
+
+    let mut width = 0;
+    let mut all_printable_ascii = true;
+    let mut text_segments = 0usize;
+    for element in AnsiElementIterator::new_without_styles(s) {
+        if let Element::Text(i, j) = element {
+            let seg = &s[i..j];
+            text_segments += 1;
+            if is_printable_ascii(seg) {
+                width += seg.len();
+                if all_printable_ascii && width > display_width {
                     break;
                 }
-                result.push_str(g);
-                used += width_of_grapheme;
+            } else {
+                all_printable_ascii = false;
+                width += seg.width();
             }
-        } else {
-            result.push_str(t);
+        }
+    }
+    let fits = if all_printable_ascii || text_segments <= 1 {
+        width <= display_width
+    } else {
+        strip_ansi_codes(s).width() <= display_width
+    };
+    if fits {
+        return Cow::Borrowed(s);
+    }
+
+    let result_tail = if !tail.is_empty() {
+        truncate_str(tail, display_width, "")
+    } else {
+        Cow::Borrowed("")
+    };
+    let mut used = measure_text_width(&result_tail);
+    let mut result = String::with_capacity(s.len().min(display_width + 256) + result_tail.len());
+    for element in AnsiElementIterator::new_without_styles(s) {
+        match element {
+            Element::Text(i, j) => {
+                let t = &s[i..j];
+                if is_printable_ascii(t) {
+                    let remaining = display_width.saturating_sub(used);
+                    let take = t.len().min(remaining);
+                    result.push_str(&t[..take]);
+                    used += take;
+                } else {
+                    push_truncated_text(&mut result, t, display_width, &mut used);
+                }
+            }
+            Element::Sgr(_, i, j)
+            | Element::Csi(i, j)
+            | Element::Esc(i, j)
+            | Element::Osc(i, j) => result.push_str(&s[i..j]),
         }
     }
 
     result.push_str(&result_tail);
-    Cow::from(result)
+    Cow::Owned(result)
 }
 
 /// Truncate string `s` so it fits into `display_width`, ignoring any ANSI escape sequences when
@@ -107,15 +211,27 @@ pub fn truncate_str<'a>(s: &'a str, display_width: usize, tail: &str) -> Cow<'a,
 /// the resulting string is *shorter* than `display_width`. But this way the result is always a
 /// prefix of the input `s`.
 pub fn truncate_str_short(s: &str, display_width: usize) -> &str {
+    if s.len() <= display_width {
+        return s;
+    }
     let mut used = 0;
-    for element in AnsiElementIterator::new(s) {
+    for element in AnsiElementIterator::new_without_styles(s) {
         if let Element::Text(i, j) = element {
-            for (offset, g) in s[i..j].grapheme_indices(true) {
-                let width_of_grapheme = g.width();
-                if used + width_of_grapheme > display_width {
-                    return &s[..i + offset];
+            let t = &s[i..j];
+            if is_printable_ascii(t) {
+                let remaining = display_width.saturating_sub(used);
+                if t.len() > remaining {
+                    return &s[..i + remaining];
                 }
-                used += width_of_grapheme;
+                used += t.len();
+            } else {
+                for (offset, g) in t.grapheme_indices(true) {
+                    let width_of_grapheme = g.width();
+                    if used + width_of_grapheme > display_width {
+                        return &s[..i + offset];
+                    }
+                    used += width_of_grapheme;
+                }
             }
         }
     }
@@ -139,7 +255,7 @@ pub fn wrap_str(s: &str, display_width: usize) -> Vec<String> {
     // The SGR sequences since the last reset, and the OSC 8 sequence of the open hyperlink.
     let mut active_sgr = String::new();
     let mut active_hyperlink = String::new();
-    for element in AnsiElementIterator::new(s) {
+    for element in AnsiElementIterator::new_without_styles(s) {
         match element {
             Element::Text(i, j) => {
                 for g in s[i..j].graphemes(true) {
@@ -219,7 +335,7 @@ pub fn string_starts_with_ansi_style_sequence(s: &str) -> bool {
     if !matches!(s.as_bytes().first(), Some(0x1b | 0x7f)) {
         return false;
     }
-    AnsiElementIterator::new(s)
+    AnsiElementIterator::new_without_styles(s)
         .next()
         .map(|el| matches!(el, Element::Sgr(_, _, _)))
         .unwrap_or(false)
@@ -229,41 +345,45 @@ pub fn string_starts_with_ansi_style_sequence(s: &str) -> bool {
 /// counts bytes in non-ANSI-escape-sequence content only. All ANSI escape sequences in the
 /// original string are preserved.
 pub fn ansi_preserving_slice(s: &str, start: usize) -> String {
-    if !s.as_bytes().contains(&0x1b) {
+    if !s.contains('\x1b') {
         return s[start.min(s.len())..].to_owned();
     }
-    AnsiElementIterator::new(s)
-        .scan(0, |index, element| {
-            // `index` is the index in non-ANSI-escape-sequence content.
-            Some(match element {
-                Element::Sgr(_, a, b) => &s[a..b],
-                Element::Csi(a, b) => &s[a..b],
-                Element::Esc(a, b) => &s[a..b],
-                Element::Osc(a, b) => &s[a..b],
-                Element::Text(a, b) => {
-                    let i = *index;
-                    *index += b - a;
-                    if *index <= start {
-                        // This text segment ends before start, so contributes no bytes.
-                        ""
-                    } else if i > start {
-                        // This section starts after `start`, so contributes all its bytes.
-                        &s[a..b]
-                    } else {
-                        // This section contributes those bytes that are >= start
-                        &s[(a + start - i)..b]
-                    }
+    let mut out = String::with_capacity(s.len());
+    let mut index = 0;
+    for element in AnsiElementIterator::new_without_styles(s) {
+        match element {
+            Element::Sgr(_, a, b)
+            | Element::Csi(a, b)
+            | Element::Esc(a, b)
+            | Element::Osc(a, b) => {
+                out.push_str(&s[a..b]);
+            }
+            Element::Text(a, b) => {
+                let i = index;
+                index += b - a;
+                if index <= start {
+                    // This text segment ends before start, so contributes no bytes.
+                } else if i > start {
+                    // This section starts after `start`, so contributes all its bytes.
+                    out.push_str(&s[a..b]);
+                } else {
+                    // This section contributes those bytes that are >= start
+                    out.push_str(&s[(a + start - i)..b]);
                 }
-            })
-        })
-        .join("")
+            }
+        }
+    }
+    out
 }
 
 /// Return the byte index in `s` of the i-th text byte in `s`. I.e. `i` counts
 /// bytes in non-ANSI-escape-sequence content only.
 pub fn ansi_preserving_index(s: &str, i: usize) -> Option<usize> {
+    if !s.contains('\x1b') {
+        return (i < s.len()).then_some(i);
+    }
     let mut index = 0;
-    for element in AnsiElementIterator::new(s) {
+    for element in AnsiElementIterator::new_without_styles(s) {
         if let Element::Text(a, b) = element {
             index += b - a;
             if index > i {
@@ -274,6 +394,7 @@ pub fn ansi_preserving_index(s: &str, i: usize) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn ansi_strings_iterator(s: &str) -> impl Iterator<Item = (&str, bool)> {
     AnsiElementIterator::new(s).map(move |el| match el {
         Element::Sgr(_, i, j) => (&s[i..j], true),
@@ -284,6 +405,7 @@ fn ansi_strings_iterator(s: &str) -> impl Iterator<Item = (&str, bool)> {
     })
 }
 
+#[cfg(test)]
 fn strip_ansi_codes_from_strings_iterator<'a>(
     strings: impl Iterator<Item = (&'a str, bool)>,
 ) -> String {
@@ -607,6 +729,120 @@ mod tests {
                         "ansi_preserving_slice({s:?}, {start})"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_truncate_str_fast_paths_match_reference() {
+        use std::borrow::Cow;
+
+        use super::{
+            ansi_strings_iterator, is_printable_ascii, strip_ansi_codes_from_strings_iterator,
+        };
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+
+        // Independent reference matching the original Vec + stripped String implementation.
+        fn reference_truncate_str<'a>(
+            s: &'a str,
+            display_width: usize,
+            tail: &str,
+        ) -> Cow<'a, str> {
+            let items = ansi_strings_iterator(s).collect::<Vec<(&str, bool)>>();
+            let width = strip_ansi_codes_from_strings_iterator(items.iter().copied()).width();
+            if width <= display_width {
+                return Cow::from(s);
+            }
+            let result_tail = if !tail.is_empty() {
+                reference_truncate_str(tail, display_width, "").to_string()
+            } else {
+                String::new()
+            };
+            let mut used = measure_text_width(&result_tail);
+            let mut result = String::new();
+            for (t, is_ansi) in items {
+                if !is_ansi {
+                    for g in t.graphemes(true) {
+                        let width_of_grapheme = g.width();
+                        if used + width_of_grapheme > display_width {
+                            if width_of_grapheme == 2 && used < display_width {
+                                result.push(' ');
+                            }
+                            break;
+                        }
+                        result.push_str(g);
+                        used += width_of_grapheme;
+                    }
+                } else {
+                    result.push_str(t);
+                }
+            }
+            result.push_str(&result_tail);
+            Cow::from(result)
+        }
+
+        // Verify is_printable_ascii across SIMD chunk boundaries (len < 16, == 16, > 16)
+        // and boundary bytes 0x1f, 0x20, 0x7e, 0x7f, non-ASCII.
+        assert!(is_printable_ascii(""));
+        assert!(is_printable_ascii(" !\"#$%&'()*+,-./0123456789:;<=>?@~"));
+        assert!(!is_printable_ascii("0123456789abcdef\x1f"));
+        assert!(!is_printable_ascii("0123456789abcdef\x7f"));
+        assert!(!is_printable_ascii("01234567\x1f89abcdef0123456789"));
+        assert!(!is_printable_ascii("01234567\x7f89abcdef0123456789"));
+        assert!(!is_printable_ascii("0123456789abcdefバー"));
+
+        // Zero-allocation Borrowed fast paths when input fits.
+        assert!(matches!(
+            truncate_str("short", 5, "→"),
+            Cow::Borrowed("short")
+        ));
+        let styled_fits = "\x1b[38;2;248;248;242mhello world\x1b[0m";
+        assert!(matches!(
+            truncate_str(styled_fits, 11, "→"),
+            Cow::Borrowed(s) if s == styled_fits
+        ));
+        let non_ascii_fits = "バー";
+        assert!(matches!(
+            truncate_str(non_ascii_fits, 4, "→"),
+            Cow::Borrowed("バー")
+        ));
+
+        let long_ascii = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let long_styled =
+            "\x1b[38;2;248;248;242m0123456789abcdef\x1b[0m \x1b[1;31mghijklmnopqrstuvwxyz\x1b[0m";
+        let samples = [
+            "",
+            "abc",
+            long_ascii,
+            "a\nb\nc\nd",
+            "a\r\nb\r\nc",
+            "1＃4＃5",
+            "バーbaz",
+            "\x1b[31mabc\x1b[0m",
+            long_styled,
+            "\x1b[38;5;4m\x1b]8;;https://example.com\x1b\\src/ansi/modバー.rs\x1b]8;;\x1b\\\x1b[0m",
+            "1\x1b[31m＃\x1b[0ma",
+            "\r\x1b[0m\n",
+            "#\x1b[0m\u{fe0f}",
+            "abc\x1b[31",
+            "a\x7fb\x1b[0mc",
+        ];
+        let tails = ["", "→", "…", "／", "\x1b[31m→\x1b[0m"];
+
+        for s in &samples {
+            for &w in &[0usize, 1, 2, 3, 4, 5, 10, 16, 20, 40, 100] {
+                for tail in &tails {
+                    assert_eq!(
+                        truncate_str(s, w, tail),
+                        reference_truncate_str(s, w, tail),
+                        "truncate_str({s:?}, {w}, {tail:?})"
+                    );
+                }
+                // Check truncate_str_short too.
+                let short = truncate_str_short(s, w);
+                assert!(s.starts_with(short));
+                assert!(measure_text_width(short) <= w || s.contains('\r'));
             }
         }
     }
